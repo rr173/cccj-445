@@ -263,6 +263,82 @@ CREATE TABLE IF NOT EXISTS continuation_items (
 
 CREATE INDEX IF NOT EXISTS idx_continuation_items_session
     ON continuation_items(session_id, list_id);
+
+-- ======================================================================
+-- Accessible museum tour bookings and joint swap plans
+-- ======================================================================
+
+CREATE TABLE IF NOT EXISTS tour_sessions (
+    session_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    venue TEXT,
+    planned_start_at TEXT NOT NULL,
+    planned_end_at TEXT NOT NULL,
+    actual_start_at TEXT,
+    capacity_regular INTEGER NOT NULL,
+    capacity_wheelchair INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tour_bookings (
+    booking_id TEXT PRIMARY KEY,
+    leader_name TEXT NOT NULL,
+    contact TEXT,
+    regular_count INTEGER NOT NULL,
+    wheelchair_count INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS tour_booking_stops (
+    stop_id TEXT PRIMARY KEY,
+    booking_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    UNIQUE(booking_id, session_id),
+    UNIQUE(booking_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tour_stops_session ON tour_booking_stops(session_id);
+CREATE INDEX IF NOT EXISTS idx_tour_stops_booking ON tour_booking_stops(booking_id);
+
+CREATE TABLE IF NOT EXISTS tour_swap_plans (
+    plan_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'pending',
+    confirm_deadline TEXT NOT NULL,
+    invalidate_reason TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    finalized_at TEXT,
+    UNIQUE(idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS tour_swap_plan_groups (
+    group_row_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    original_route_json TEXT NOT NULL,
+    candidates_json TEXT NOT NULL,
+    selected_rank INTEGER NOT NULL,
+    selected_route_json TEXT NOT NULL,
+    UNIQUE(plan_id, booking_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_swap_groups_booking ON tour_swap_plan_groups(booking_id);
+CREATE INDEX IF NOT EXISTS idx_swap_groups_plan ON tour_swap_plan_groups(plan_id);
+
+CREATE TABLE IF NOT EXISTS tour_swap_decisions (
+    decision_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    UNIQUE(plan_id, booking_id)
+);
 """
 
 

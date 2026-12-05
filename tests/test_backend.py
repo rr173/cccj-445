@@ -62,6 +62,9 @@ class BackendHttpTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
+        bookings = getattr(cls.server, "bookings", None)
+        if bookings is not None:
+            bookings.stop_sweeper()
         cls.server.server_close()
         cls.server.db.close()
         cls.thread.join(timeout=5)

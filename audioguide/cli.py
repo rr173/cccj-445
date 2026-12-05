@@ -33,6 +33,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:  # pragma: no cover
         pass
     finally:
+        server.shutdown()
+        bookings = getattr(server, "bookings", None)
+        if bookings is not None:
+            bookings.stop_sweeper()
         server.server_close()
         db = getattr(server, "db", None)
         if db is not None:

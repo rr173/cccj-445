@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlparse
 
+from .booking import BookingService
 from .domain import ApiError
 from .service import Service
 from .storage import Database
@@ -15,6 +16,7 @@ from .storage import Database
 
 class ApiHandler(BaseHTTPRequestHandler):
     service: Service
+    bookings: BookingService
 
     server_version = "VolunteerGuide/1.0"
     protocol_version = "HTTP/1.1"
@@ -103,6 +105,9 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # --------------------------------------------------------------- routing
     def route(self, method: str, path: str, query: dict[str, str], body: dict[str, Any]) -> tuple[int, Any]:
+        if path.startswith("/api/tour/"):
+            return self.route_tour(method, path, query, body)
+
         s = self.service
 
         if path == "/healthz":
@@ -130,6 +135,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "POST /api/equivalence-proofs/{id}/accept|reject",
                     "GET /api/gaps",
                     "GET /api/sessions/{id}/audience-view",
+                    "GET/POST /api/tour/sessions",
+                    "POST /api/tour/sessions/{id}/start",
+                    "GET /api/tour/sessions/{id}/roster",
+                    "GET/POST /api/tour/bookings",
+                    "POST /api/tour/bookings/{id}/cancel",
+                    "GET/POST /api/tour/swap-plans",
+                    "POST /api/tour/swap-plans/{id}/accept|reject",
                 ],
             }
 
@@ -346,6 +358,81 @@ class ApiHandler(BaseHTTPRequestHandler):
         raise ApiError(404, "not_found", f"没有这个本地接口: {method} {path}", {"path": path})
 
 
+    # --------------------------------------------------------- tour bookings
+    def route_tour(self, method: str, path: str, query: dict[str, str], body: dict[str, Any]) -> tuple[int, Any]:
+        b = self.bookings
+
+        # Tour sessions (guided sessions with regular + wheelchair capacity)
+        if path == "/api/tour/sessions":
+            if method == "GET":
+                include_open = not _bool(query.get("unstarted_only", "false"))
+                return 200, b.list_tour_sessions(include_open=include_open)
+            if method == "POST":
+                return 201, b.create_tour_session(body)
+        m = re.fullmatch(r"/api/tour/sessions/([^/]+)", path)
+        if m and method == "GET":
+            return 200, b.get_tour_session(m.group(1))
+        m = re.fullmatch(r"/api/tour/sessions/([^/]+)/start", path)
+        if m and method == "POST":
+            return 200, b.start_tour_session(m.group(1), body)
+        m = re.fullmatch(r"/api/tour/sessions/([^/]+)/roster", path)
+        if m and method == "GET":
+            session_id = m.group(1)
+            data = b.get_tour_session(session_id)
+            return 200, {
+                "session_id": session_id,
+                "title": data["title"],
+                "is_open": data["is_open"],
+                "effective_start_at": data["effective_start_at"],
+                "roster": data["roster"],
+                "capacity_regular": data["capacity_regular"],
+                "capacity_wheelchair": data["capacity_wheelchair"],
+                "booked_regular": data["booked_regular"],
+                "booked_wheelchair": data["booked_wheelchair"],
+                "reserved_regular": data["reserved_regular"],
+                "reserved_wheelchair": data["reserved_wheelchair"],
+                "available_regular": data["available_regular"],
+                "available_wheelchair": data["available_wheelchair"],
+            }
+
+        # Group bookings
+        if path == "/api/tour/bookings":
+            if method == "GET":
+                return 200, b.list_bookings(query.get("status"))
+            if method == "POST":
+                booking, created = b.create_booking(body)
+                return (201 if created else 200), booking
+        m = re.fullmatch(r"/api/tour/bookings/([^/]+)", path)
+        if m and method == "GET":
+            return 200, b.get_booking(m.group(1))
+        m = re.fullmatch(r"/api/tour/bookings/([^/]+)/cancel", path)
+        if m and method == "POST":
+            return 200, b.cancel_booking(m.group(1), body)
+
+        # Joint swap plans
+        if path == "/api/tour/swap-plans":
+            if method == "GET":
+                return 200, b.list_swap_plans(
+                    status=query.get("status"), booking_id=query.get("booking_id")
+                )
+            if method == "POST":
+                plan, created = b.create_swap_plan(body)
+                return (201 if created else 200), plan
+        m = re.fullmatch(r"/api/tour/swap-plans/([^/]+)", path)
+        if m and method == "GET":
+            return 200, b.get_swap_plan(m.group(1))
+        m = re.fullmatch(r"/api/tour/swap-plans/([^/]+)/(accept|reject)", path)
+        if m and method == "POST":
+            body = dict(body)
+            body.setdefault("decision", m.group(2))
+            return 200, b.decide_swap_plan(m.group(1), body, decision_override=m.group(2))
+        m = re.fullmatch(r"/api/tour/swap-plans/([^/]+)/decisions", path)
+        if m and method == "POST":
+            return 200, b.decide_swap_plan(m.group(1), body)
+
+        raise ApiError(404, "not_found", f"没有这个本地接口: {method} {path}", {"path": path})
+
+
 def _bool(value: str) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
 
@@ -359,8 +446,15 @@ def _now() -> str:
 def create_server(host: str = "127.0.0.1", port: int = 8000, db_path: str = "audioguide.db") -> ThreadingHTTPServer:
     db = Database(db_path)
     service = Service(db)
-    handler = type("ConfiguredApiHandler", (ApiHandler,), {"service": service})
+    bookings = BookingService(db, op_lock=service.op_lock)
+    handler = type(
+        "ConfiguredApiHandler",
+        (ApiHandler,),
+        {"service": service, "bookings": bookings},
+    )
     server = ThreadingHTTPServer((host, port), handler)
     server.db = db  # type: ignore[attr-defined]
     server.service = service  # type: ignore[attr-defined]
+    server.bookings = bookings  # type: ignore[attr-defined]
+    bookings.start_sweeper()
     return server

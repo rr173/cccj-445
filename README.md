@@ -341,10 +341,148 @@ server.py                 # 根入口
 audioguide/
   cli.py                  # 命令行参数和启动
   http_api.py             # HTTP 路由、JSON、线程服务器
-  service.py              # 用例服务、状态机、授权和覆盖计算
+  service.py              # 讲解接续用例服务、状态机、授权和覆盖计算
+  booking.py              # 场馆团体预约与联合换场用例服务
   storage.py              # SQLite schema 与连接
   domain.py               # 时间/身份/差异/覆盖纯逻辑
-tests/test_backend.py     # 端到端 HTTP 不变量测试
+tests/test_backend.py     # 讲解接续端到端 HTTP 不变量测试
+tests/test_tour_booking.py# 团体预约与联合换场端到端测试
 ```
 
 数据保存在 SQLite 文件中；删除数据库文件即可重置。测试会使用临时数据库，不会污染默认 `audioguide.db`。
+
+---
+
+# 场馆无障碍导览：团体预约与联合换场
+
+同一后端还提供多馆无障碍导览的团体预约能力。馆务为讲解场次登记**普通席**与**轮椅位**两类名额；团体按一条按参观顺序排列的场次线路报名，需要联合换场时由各领队分别确认。所有接口前缀为 `/api/tour`，规则与讲解接续服务共用同一把操作锁和同一个 SQLite 文件，重启后规则不变。
+
+## 核心规则
+
+1. **场次与名额**：场次登记两类容量；只有**尚未开场**且名额够的场次才能排入线路。开场时间取 `min(排定开场, 实际开场)`，实际开场登记一旦到达该时刻即生效（未来时刻的登记不会提前开场）。
+2. **线路**：线路内场次不得重复；按参观顺序排列，各站半开区间 `[start,end)` 不得重叠，前站结束时刻可以等于下一站开场时刻。整团在每站都要占足 `regular_count` 个普通席和 `wheelchair_count` 个轮椅位。
+3. **报名/退订**：报名成功后用报名号查看生效线路。原线路任一场次已开场的团不能换场也不能退订。
+4. **联合换场（求解）**：为每团提交按偏好排列的候选线路（顺位从 1 起）和统一确认截止时间。服务为每团选一条，所有团一齐换过去仍坐得下才出方案：优先**总顺位最小**，平局时按报名号字典序逐团比较顺位；无解返回 `409 swap_no_solution`，原票照常可用。
+5. **确认与失效**：每团只能参加一份待确认方案；各团分别 `accept/reject`，全部同意后在**一个数据库事务**内整批换票，任何请求都看不到只换了一部分团的名单。出现任一拒绝、退订、截止时间到达、或任一原线路/选中线路场次开场，整份方案立即失效（后台巡检 0.25 秒一次，读接口也会惰性校验）。
+6. **名额保护（不超额）**：待确认方案会预留兑现所需名额。场次的受保护占用 = 当前已报名占用 + 各待确认方案在该场次的**正净增量**（方案内团体原线路腾出的名额会计入）。因此无论哪些方案最终获准/失效都不会超额；余量内的新报名仍可办理。涉及不同团的方案可同时存在，即使使用相同场次。
+7. **幂等**：报名、方案创建支持 `idempotency_key`；重复提交同一决定只产生一条决定、同一换票结果，重复同决定返回同一状态，提交相反决定返回 `409 decision_locked`。
+
+## 本地 HTTP 操作与示例
+
+### 1. 馆务登记讲解场次
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/tour/sessions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "title": "青铜器馆上午场",
+    "venue": "青铜馆",
+    "planned_start_at": "2030-03-10T09:00:00Z",
+    "planned_end_at":   "2030-03-10T10:00:00Z",
+    "capacity_regular": 10,
+    "capacity_wheelchair": 2
+  }'
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/tour/sessions` | 登记场次（两类名额、排定时间） |
+| GET | `/api/tour/sessions` | 场次列表；`?unstarted_only=true` 只看未开场 |
+| GET | `/api/tour/sessions/{id}` | 场次详情：容量、已订、预留、可订余量、名单 |
+| POST | `/api/tour/sessions/{id}/start` | 登记实际开场（body 可带 `actual_start_at`，默认当前时间） |
+| GET | `/api/tour/sessions/{id}/roster` | 进场名单 + 还可接受的普通席/轮椅位预订量 |
+
+### 2. 团体报名、查询、退订
+
+```bash
+# 报名：两类名额需求 + 按参观顺序的场次线路
+curl -s -X POST http://127.0.0.1:8000/api/tour/bookings \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "leader_name": "领队甲",
+    "contact": "13800000000",
+    "regular_count": 5,
+    "wheelchair_count": 1,
+    "route": ["tsess_aaaa", "tsess_bbbb"],
+    "idempotency_key": "team-a-2030-03-10"
+  }'
+
+# 用报名号查看生效线路
+curl -s http://127.0.0.1:8000/api/tour/bookings/book_xxxx
+
+# 退订（原线路已开场则 409）
+curl -s -X POST http://127.0.0.1:8000/api/tour/bookings/book_xxxx/cancel \
+  -H 'Content-Type: application/json' -d '{"reason": "行程变更"}'
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/tour/bookings` | 报名；满额/开场/线路重叠返回 409，线路重复或缺场返回 400/404 |
+| GET | `/api/tour/bookings` | 全部报名，可 `?status=active/cancelled` |
+| GET | `/api/tour/bookings/{id}` | 报名详情与当前生效线路、待确认方案号 |
+| POST | `/api/tour/bookings/{id}/cancel` | 退订；会同时作废涉及该团的待确认方案 |
+
+### 3. 发起联合换场
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/tour/swap-plans \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "confirm_deadline": "2030-03-10T08:00:00Z",
+    "idempotency_key": "joint-swap-2030-03-10-1",
+    "groups": [
+      {
+        "booking_id": "book_aaaa",
+        "candidates": [
+          {"route": ["tsess_cccc", "tsess_dddd"]},
+          {"route": ["tsess_aaaa", "tsess_bbbb"]}
+        ]
+      },
+      {
+        "booking_id": "book_bbbb",
+        "candidates": [
+          {"route": ["tsess_aaaa", "tsess_bbbb"]},
+          {"route": ["tsess_cccc", "tsess_dddd"]}
+        ]
+      }
+    ]
+  }'
+```
+
+返回中每个团体带 `selected_rank`（选中的顺位）与 `selected_route`（选中的新线路），并整体返回方案状态。无解时：
+
+```json
+{"error": {"code": "swap_no_solution", "message": "所有候选组合都无法同时满足场次名额，办理失败，原票照常"}}
+```
+
+### 4. 各团分别同意/拒绝、查询方案状态与各团决定
+
+```bash
+# 同意（也可 POST /api/tour/swap-plans/{id}/decisions，body 带 "decision":"accept"）
+curl -s -X POST http://127.0.0.1:8000/api/tour/swap-plans/swap_xxxx/accept \
+  -H 'Content-Type: application/json' -d '{"booking_id": "book_aaaa"}'
+
+# 拒绝：方案立即失效，原票照常
+curl -s -X POST http://127.0.0.1:8000/api/tour/swap-plans/swap_xxxx/reject \
+  -H 'Content-Type: application/json' -d '{"booking_id": "book_bbbb"}'
+
+# 查方案状态和每团决定
+curl -s http://127.0.0.1:8000/api/tour/swap-plans/swap_xxxx
+curl -s 'http://127.0.0.1:8000/api/tour/swap-plans?status=pending'
+curl -s 'http://127.0.0.1:8000/api/tour/swap-plans?booking_id=book_aaaa'
+```
+
+方案状态取值：`pending`（待确认）、`swapped`（已整批换票）、`invalidated`（已失效，`invalidate_reason` 为 `rejected / booking_cancelled / deadline_passed / original_session_started / selected_session_started`）。办理期间原票始终有效并照常出现在各场名单上；只有 `swapped` 后名单才整体切换。
+
+### 主要错误码
+
+| code | 含义 |
+|---|---|
+| `tour_session_started` | 场次已开场，不能报名/排入线路/换场/退订 |
+| `route_stops_overlap` | 线路相邻站时间重叠 |
+| `duplicate_session_in_route` | 同一线路内场次重复 |
+| `not_enough_regular_seats` / `not_enough_wheelchair_seats` | 对应类型名额不足（含待确认方案预留） |
+| `swap_no_solution` | 候选组合无一齐可行解，办理失败原票照常 |
+| `group_already_in_pending_plan` | 该团已参加另一份待确认方案 |
+| `plan_not_pending` | 方案已结束，不能再提交决定 |
+| `decision_locked` | 决定已提交且不可更改（重复相同决定仍幂等返回） |
