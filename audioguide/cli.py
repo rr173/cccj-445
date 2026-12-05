@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import signal
-import time
+import threading
 
 from .http_api import create_server
 
@@ -24,7 +24,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def _handle_signal(signum: int, frame: object) -> None:  # pragma: no cover
         stop["value"] = True
-        server.shutdown()
+        # shutdown() must run off the serve_forever thread (the main thread
+        # here), otherwise it waits for itself and deadlocks.
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)

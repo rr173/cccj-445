@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlparse
 
+from .admissions import AdmissionService
 from .booking import BookingService
 from .domain import ApiError
 from .service import Service
@@ -17,6 +18,7 @@ from .storage import Database
 class ApiHandler(BaseHTTPRequestHandler):
     service: Service
     bookings: BookingService
+    admissions: AdmissionService
 
     server_version = "VolunteerGuide/1.0"
     protocol_version = "HTTP/1.1"
@@ -142,6 +144,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "POST /api/tour/bookings/{id}/cancel",
                     "GET/POST /api/tour/swap-plans",
                     "POST /api/tour/swap-plans/{id}/accept|reject",
+                    "GET/POST /api/tour/gates",
+                    "GET/POST /api/tour/admissions/authorizations",
+                    "GET /api/tour/admissions/authorizations/{id}",
+                    "POST /api/tour/admissions/authorizations/{id}/reconcile",
+                    "GET /api/tour/admissions/session-summary?session_id=",
+                    "GET /api/tour/admissions/bookings/{id}/ledger",
+                    "GET /api/tour/terminals/{terminal_id}/authorizations",
+                    "POST /api/tour/terminals/{terminal_id}/records",
+                    "POST /api/tour/terminals/{terminal_id}/seals",
                 ],
             }
 
@@ -430,6 +441,50 @@ class ApiHandler(BaseHTTPRequestHandler):
         if m and method == "POST":
             return 200, b.decide_swap_plan(m.group(1), body)
 
+        # ------------------------------------------------- offline gate admission
+        a = self.admissions
+
+        if path == "/api/tour/gates":
+            if method == "GET":
+                return 200, a.list_gates()
+            if method == "POST":
+                return 201, a.register_gate(body)
+
+        if path == "/api/tour/admissions/authorizations":
+            if method == "GET":
+                return 200, a.list_authorizations(query)
+            if method == "POST":
+                auth, created = a.issue_authorization(body)
+                return (201 if created else 200), auth
+        m = re.fullmatch(r"/api/tour/admissions/authorizations/([^/]+)", path)
+        if m and method == "GET":
+            return 200, a.get_authorization(m.group(1))
+        m = re.fullmatch(r"/api/tour/admissions/authorizations/([^/]+)/reconcile", path)
+        if m and method == "POST":
+            return 200, a.reconcile(m.group(1))
+
+        if path == "/api/tour/admissions/session-summary" and method == "GET":
+            session_id = query.get("session_id") or query.get("session")
+            if not session_id:
+                raise ApiError(400, "missing_session_id", "必须提供 session_id 查询参数")
+            return 200, a.session_summary(session_id)
+
+        m = re.fullmatch(r"/api/tour/admissions/bookings/([^/]+)/ledger", path)
+        if m and method == "GET":
+            return 200, a.booking_ledger(m.group(1))
+
+        # Terminal pull / upload endpoints (terminal id is in the path and is
+        # cross-checked against every authorization and record payload).
+        m = re.fullmatch(r"/api/tour/terminals/([^/]+)/authorizations", path)
+        if m and method == "GET":
+            return 200, a.terminal_authorizations(m.group(1))
+        m = re.fullmatch(r"/api/tour/terminals/([^/]+)/records", path)
+        if m and method == "POST":
+            return 200, a.ingest_records(m.group(1), body)
+        m = re.fullmatch(r"/api/tour/terminals/([^/]+)/seals", path)
+        if m and method == "POST":
+            return 200, a.ingest_seal(m.group(1), body)
+
         raise ApiError(404, "not_found", f"没有这个本地接口: {method} {path}", {"path": path})
 
 
@@ -447,14 +502,19 @@ def create_server(host: str = "127.0.0.1", port: int = 8000, db_path: str = "aud
     db = Database(db_path)
     service = Service(db)
     bookings = BookingService(db, op_lock=service.op_lock)
+    admissions = AdmissionService(db, op_lock=service.op_lock)
+    # Cross-service invariants: booking cancel/swap consult the admission
+    # ledger; both share the same lock and SQLite file.
+    bookings.admissions = admissions
     handler = type(
         "ConfiguredApiHandler",
         (ApiHandler,),
-        {"service": service, "bookings": bookings},
+        {"service": service, "bookings": bookings, "admissions": admissions},
     )
     server = ThreadingHTTPServer((host, port), handler)
     server.db = db  # type: ignore[attr-defined]
     server.service = service  # type: ignore[attr-defined]
     server.bookings = bookings  # type: ignore[attr-defined]
+    server.admissions = admissions  # type: ignore[attr-defined]
     bookings.start_sweeper()
     return server

@@ -1,0 +1,34 @@
+Volunteer guide backend listening on http://127.0.0.1:38859 (db=/workspace/examples/.offline_demo/center.db)
+Health: GET /healthz; API index: GET /
+[http] 127.0.0.1 - "GET /healthz HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/sessions HTTP/1.1" 201 -
+[http] 127.0.0.1 - "POST /api/tour/bookings HTTP/1.1" 201 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 201 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 409 -
+[http] 127.0.0.1 - "GET /api/tour/terminals/term_underground_t1/authorizations HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/session-summary?session_id=tsess_8a9dcfdea86b42a6 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 409 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 409 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/seals HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/records HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/session-summary?session_id=tsess_8a9dcfdea86b42a6 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/authorizations/auth_102997a2309c4e53 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/records HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/records HTTP/1.1" 409 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/authorizations/auth_102997a2309c4e53 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/records HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_underground_t1/seals HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/session-summary?session_id=tsess_8a9dcfdea86b42a6 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/admissions/authorizations HTTP/1.1" 201 -
+[http] 127.0.0.1 - "GET /api/tour/terminals/term_main_t2/authorizations HTTP/1.1" 200 -
+Volunteer guide backend listening on http://127.0.0.1:38859 (db=/workspace/examples/.offline_demo/center.db)
+Health: GET /healthz; API index: GET /
+[http] 127.0.0.1 - "GET /healthz HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/session-summary?session_id=tsess_8a9dcfdea86b42a6 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/authorizations/auth_102997a2309c4e53 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_main_t2/records HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /api/tour/terminals/term_main_t2/seals HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/terminals/term_main_t2/authorizations HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/session-summary?session_id=tsess_8a9dcfdea86b42a6 HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /api/tour/admissions/bookings/book_demo_group/ledger HTTP/1.1" 200 -

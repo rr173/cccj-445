@@ -71,6 +71,9 @@ class BookingService:
     def __init__(self, db: Database, op_lock: threading.RLock | None = None) -> None:
         self.db = db
         self.op_lock = op_lock or threading.RLock()
+        # Injected by the HTTP wiring after construction; the offline
+        # admission service shares this database and operation lock.
+        self.admissions: Any = None
         self._stop_event = threading.Event()
         self._sweeper: threading.Thread | None = None
 
@@ -551,6 +554,14 @@ class BookingService:
                     {"session_id": stop["session_id"]},
                 )
 
+        # Offline verification ledger: any station with an unsettled gate
+        # authorization or an actual release record cannot be removed from
+        # the effective line by cancelling the whole registration.
+        if self.admissions is not None:
+            self.admissions.assert_stations_removable(
+                booking_id, [stop["session_id"] for stop in route]
+            )
+
         reason_note = body.get("reason")
         timestamp = now_iso()
 
@@ -632,6 +643,14 @@ class BookingService:
             raw_candidates = raw_group.get("candidates") or raw_group.get("candidate_routes")
             if not isinstance(raw_candidates, list) or not raw_candidates:
                 raise ApiError(400, "missing_candidates", f"团体 {booking_id} 缺少候选新线路")
+            # Stations carrying an unsettled authorization or any release
+            # record are locked into the effective line: a candidate that
+            # drops one is not a feasible swap choice (it is still stored and
+            # shown with admission_allowed=false, preserving rank order).
+            locked_stations = (
+                self.admissions.locked_session_ids(booking_id)
+                if self.admissions is not None else set()
+            )
             candidates: list[dict[str, Any]] = []
             candidate_keys: set[tuple[str, ...]] = set()
             for rank, raw_candidate in enumerate(raw_candidates, start=1):
@@ -651,7 +670,16 @@ class BookingService:
                     int(booking["wheelchair_count"]),
                     check_capacity=False,
                 )
-                candidates.append({"rank": rank, "route": route})
+                dropped_locked = [
+                    session_id for session_id in original_route
+                    if session_id in locked_stations and session_id not in route
+                ]
+                candidates.append({
+                    "rank": rank,
+                    "route": route,
+                    "admission_allowed": not dropped_locked,
+                    "admission_dropped_locked_stations": dropped_locked,
+                })
             groups.append({
                 "position": position,
                 "booking_id": booking_id,
@@ -762,6 +790,8 @@ class BookingService:
             booking = group["booking"]
             reg, wch = int(booking["regular_count"]), int(booking["wheelchair_count"])
             for candidate in group["candidates"]:
+                if not candidate.get("admission_allowed", True):
+                    continue  # drops a station with live verification ledger
                 rank, route = candidate["rank"], candidate["route"]
                 if all(fits(session_id, reg, wch) for session_id in route):
                     bump(route, reg, wch, +1)
@@ -930,6 +960,13 @@ class BookingService:
             ).fetchone()
             total = len(group_rows)
             if int(accepted_rows["n"]) == total:
+                # Final defence against admission-ledger stations being
+                # dropped (plan creation already filtered such candidates).
+                if self.admissions is not None:
+                    for group in group_rows:
+                        self.admissions.assert_route_preserves_locks(
+                            group["booking_id"], loads(group["selected_route_json"], [])
+                        )
                 # All groups agreed: swap every ticket in one transaction.
                 for group in group_rows:
                     selected_route = loads(group["selected_route_json"], [])

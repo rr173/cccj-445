@@ -343,10 +343,15 @@ audioguide/
   http_api.py             # HTTP 路由、JSON、线程服务器
   service.py              # 讲解接续用例服务、状态机、授权和覆盖计算
   booking.py              # 场馆团体预约与联合换场用例服务
+  admissions.py           # 离线验票：中心发权、记录/封存回传、结清与场次账目
+  gate_terminal.py        # 可断网运行的闸口终端入口（本地 SQLite + CLI + 可选本地 HTTP）
   storage.py              # SQLite schema 与连接
   domain.py               # 时间/身份/差异/覆盖纯逻辑
 tests/test_backend.py     # 讲解接续端到端 HTTP 不变量测试
 tests/test_tour_booking.py# 团体预约与联合换场端到端测试
+tests/test_offline_admission.py # 离线验票/闸口终端/并发/重启端到端测试
+examples/demo_tour.sh     # 团体预约与联合换场示例
+examples/demo_offline_gate.py / .sh  # 分批进场、断网退班补传、余量转交第二闸口的可复跑示例
 ```
 
 数据保存在 SQLite 文件中；删除数据库文件即可重置。测试会使用临时数据库，不会污染默认 `audioguide.db`。
@@ -486,3 +491,217 @@ curl -s 'http://127.0.0.1:8000/api/tour/swap-plans?booking_id=book_aaaa'
 | `group_already_in_pending_plan` | 该团已参加另一份待确认方案 |
 | `plan_not_pending` | 方案已结束，不能再提交决定 |
 | `decision_locked` | 决定已提交且不可更改（重复相同决定仍幂等返回） |
+
+---
+
+# 场馆无障碍导览：离线验票与多闸口名额分配
+
+在团体预约服务之上新增**离线验票**子系统（`audioguide/admissions.py` 中心侧 + `audioguide/gate_terminal.py` 闸口终端）。地下入口断网时，已预约访客仍可凭报名号在闸口本地验票放行；联网后分批补传，中心按退班封存清单结清，结清后的余量才可交给其他入口。所有数据仍在同一个 SQLite 文件、同一把操作锁内，中心与终端各自重启后继续办理。
+
+## 核心模型与账目恒等式
+
+- **授权（authorization）**：馆务联网时按 `报名号 booking_id + 场次/站 session_id + 闸口 gate_id` 把该团该站的票额切成若干**名额片**，每片指定一台**馆方终端 terminal_id**，并分别给出 `regular_quota`（普通席）与 `wheelchair_quota`（轮椅位）。同一团同一站可以有任意多片授权，分给多个闸口；两类名额始终独立计算。
+- **放行记录（release）**：终端按报名号每次登记一批放行，携带两类人数；记录先在终端本地 SQLite 提交持久化，再向操作员返回回执。终端校验“累计已放 + 本次”对两类名额都不超过本授权配额（同时足额）。
+- **退班封存（seal manifest）**：闸口退班时终端把该授权下全部放行记录的 `release_id` 清单与两类合计封存，授权在本地停用（之后放行返回 `auth_sealed`）。
+- **结清（settlement）**：中心收到封存清单后，必须等清单内每条记录都到齐且合计一致，才把授权置为 `settled`。记录与封存可以乱序、分批、重送或漏传；重复内容幂等，同号不同内容的重送返回 `409` 且原记录保留。
+
+对每个 `(报名号, 站)`、每一类名额，中心台账满足：
+
+```
+票额 ticket（= 报名的 regular_count / wheelchair_count，每站占同一数）
+  = 已确认到场 C（中心已收到的放行记录合计）
+  + 离线仍可能占用 O（未结清授权的“配额 − 已收到记录”）
+  + 还能分配 A（ticket − 占用 E）
+```
+
+其中**占用 E** 的计算是保守的：已结清授权只计**实到**；任何未结清授权（`active` 或 `sealed` 等待补齐）整笔配额都继续由旧闸口占用——即使中心一条记录都没收到、封存确认也没到、旧终端很久没联网，也不会提前释放。发新授权时校验 `E + 新配额 ≤ ticket`；结清后该授权的贡献从“整笔配额”收缩为“实到”，差额即可以交给其他入口的余量。验票名额只是既有报名票额的**内部分配**，不会在场次容量中二次占用（`/api/tour/sessions/{id}/roster` 的 `booked_*` 仍只来自报名）。
+
+## 与报名/换场规则的衔接
+
+1. 只有该团**当前生效线路**中的站可以发授权；联合换场方案待确认期间，只能给**原线路与选中线路的交集站**发新授权，选中线路里的新站等整批换票生效后再办（错误码 `station_not_in_swap_intersection`）。
+2. 某站存在**未结清授权**或**任何已收到的放行记录**时，不能通过退订或换场把该站移出生效线路：退订整体被 `409 admission_station_locked` 拒绝；联合换场求解时，会自动剔除“丢弃这些锁定站”的候选（候选仍保留在方案里并标注 `admission_allowed=false` 与 `admission_dropped_locked_stations`），仍按原顺位最小/报名号字典序规则在可行候选中选择，保留原站的候选照常参选。
+3. 换票整批生效时只替换 `tour_booking_stops`；验票表以 `(booking_id, session_id)` 为键，**该站的授权与放行账继续有效**。退订/换场均不删除验票记录；`GET /api/tour/admissions/bookings/{booking_id}/ledger` 永久保全授权与实到记录。
+4. 开场前允许准备授权、允许提前放行（验票不校验开场时间）；原有的开场/截止/换场失效规则全部不变。发权、回传、结清、退订、换票在同一把操作锁与 SQLite 事务内串行，并发下约束同样成立（见 `tests/test_offline_admission.py::test_04` 的 20 线程并发发权）。
+
+## 中心本地 HTTP 接口
+
+前缀 `/api/tour`，错误格式与既有接口一致。
+
+### 闸口与终端
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tour/gates` | 闸口列表（含绑定终端与 `terminal_last_seen_at`） |
+| POST | `/api/tour/gates` | 显式登记闸口 `{gate_id,name?,terminal_id?}`；闸口改绑终端返回 `409 gate_terminal_mismatch`（发权时也会自动登记） |
+| GET | `/api/tour/terminals/{terminal_id}/authorizations` | 终端拉取分配给它的全部授权（含中心侧已收到合计、封存与结清状态） |
+
+### 发权（馆务联网操作）
+
+`POST /api/tour/admissions/authorizations`
+
+```json
+{
+  "booking_id": "book_demo_group",
+  "session_id": "tsess_xxx",
+  "gate_id": "gate_underground_b1",
+  "gate_name": "地下一层入口闸机",
+  "terminal_id": "term_underground_t1",
+  "regular_quota": 5,
+  "wheelchair_quota": 1,
+  "idempotency_key": "demo-auth-a1-g1"
+}
+```
+
+- 成功 `201`（同 `idempotency_key` 同内容重送 `200` 返回原授权；同号不同内容 `409 idempotency_conflict`）。
+- 站不在生效线路 → `409 station_not_on_effective_route`；待确认换场期间不在交集 → `409 station_not_in_swap_intersection`。
+- 超过 `E + q ≤ ticket` → `409 admission_quota_exceeded`，`details` 带 `ticket_* / encumbered_* / allocatable_* / requested_*`。
+- 查询：`GET /api/tour/admissions/authorizations?booking_id=&session_id=&gate_id=&terminal_id=&status=`；`GET /api/tour/admissions/authorizations/{auth_id}` 含 `released_regular/wheelchair`、`record_count`、`seal`、`settlement.missing_release_ids`、`terminal_last_seen_at`；`POST /api/tour/admissions/authorizations/{auth_id}/reconcile` 手工触发一次结清尝试。
+
+### 终端回传（中心接收端）
+
+`POST /api/tour/terminals/{terminal_id}/records`
+
+```json
+{
+  "terminal_id": "term_underground_t1",
+  "records": [
+    {
+      "release_id": "rel_xxxxxxxx", "request_id": "demo-r-001",
+      "auth_id": "auth_xxx", "booking_id": "book_demo_group", "session_id": "tsess_xxx",
+      "gate_id": "gate_underground_b1", "terminal_id": "term_underground_t1",
+      "regular_count": 2, "wheelchair_count": 1,
+      "occurred_at": "2030-03-11T09:05:00Z", "created_at": "2030-03-11T09:05:01Z"
+    }
+  ]
+}
+```
+
+- 整批在一个事务内校验写入；返回每条 `accepted/duplicate` 与受影响授权的最新 `settlements`。
+- 同 `release_id` 同内容 → `duplicate`；同 `release_id` 不同内容 → `409 admission_record_conflict`（原记录保留，`details.existing/incoming` 给出对比）；同 `(auth_id,request_id)` 换号 → `409 admission_request_conflict`；累计超授权配额 → `409 auth_quota_exceeded` 且整批回滚；已结清授权收到新号 → `409 authorization_settled`（重复旧记录仍幂等）；终端/闸口/团/站与授权不一致 → `409 terminal_auth_mismatch / record_authorization_mismatch`。
+
+`POST /api/tour/terminals/{terminal_id}/seals`
+
+```json
+{
+  "seal_id": "seal_xxxxxxxx", "auth_id": "auth_xxx",
+  "sealed_at": "2030-03-11T10:30:00Z",
+  "release_ids": ["rel_...", "rel_..."],
+  "regular_total": 5, "wheelchair_total": 1
+}
+```
+
+- 同一授权只允许一份封存清单：同内容重放返回 `replayed:true`；不同清单 → `409 seal_conflict`。
+- 清单到齐且合计一致时在同一处理链路内自动结清；未齐时返回 `settled:false, reason:"waiting_records", missing_release_ids:[...]`，合计不符返回 `reason:"totals_mismatch"`。
+
+### 馆务场次账目
+
+```bash
+curl -s 'http://127.0.0.1:8000/api/tour/admissions/session-summary?session_id=tsess_xxx'
+```
+
+每个团返回一行关键账：
+
+```json
+{
+  "booking_id": "book_demo_group",
+  "ticket_regular": 8, "ticket_wheelchair": 2,
+  "confirmed_regular": 5, "confirmed_wheelchair": 1,
+  "offline_pending_regular": 0, "offline_pending_wheelchair": 0,
+  "allocatable_regular": 3, "allocatable_wheelchair": 1,
+  "encumbered_regular": 5, "encumbered_wheelchair": 1,
+  "unsettled_auth_count": 0,
+  "auths": [ { "auth_id": "...", "gate_id": "...", "status": "settled", "...": "..." } ]
+}
+```
+
+顶层 `totals` 是该场次所有团的合计。另有 `GET /api/tour/admissions/bookings/{booking_id}/ledger` 返回该团全部授权与放行记录（含已退订团的保全账）。
+
+## 可断网运行的闸口终端入口
+
+终端是纯标准库模块 `audioguide.gate_terminal`，自带 SQLite（WAL、`synchronous=FULL`），每个 CLI 调用都是新进程打开同一库文件，重启后继续。配置可用参数或环境变量 `GATE_TERMINAL_DB / CENTER_URL / TERMINAL_ID / GATE_ID`。
+
+```bash
+# 1) 首次：初始化本地库并保存身份与中心地址（联网一次）
+python3 -m audioguide.gate_terminal init \
+  --db data/gate_g1.db --terminal-id term_underground_t1 \
+  --gate-id gate_underground_b1 --center http://127.0.0.1:8000
+
+# 2) 联网拉取分配给本终端的授权片
+python3 -m audioguide.gate_terminal pull --db data/gate_g1.db
+
+# 3) 断网分批放行（按报名号对应的授权；先持久化再回执）
+python3 -m audioguide.gate_terminal checkin --db data/gate_g1.db \
+  --auth-id auth_xxx --regular 2 --wheelchair 1 --request-id req-001
+#   也可 --booking-id book_xxx --session-id tsess_xxx（本地唯一匹配时）
+#   同 --request-id 同内容重送 -> 返回原 release；改内容 -> 退出码 2
+#   超额/两类不同时足额 -> terminal_quota_exceeded（退出码 2，不写记录）
+
+# 4) 随时查看本地台账（离线可用）
+python3 -m audioguide.gate_terminal status --db data/gate_g1.db
+python3 -m audioguide.gate_terminal auths  --db data/gate_g1.db
+python3 -m audioguide.gate_terminal records --db data/gate_g1.db [--pending]
+
+# 5) 退班封存（也可 seal --all 封存本终端全部授权）
+python3 -m audioguide.gate_terminal seal --db data/gate_g1.db --auth-id auth_xxx
+python3 -m audioguide.gate_terminal manifest --db data/gate_g1.db --auth-id auth_xxx
+
+# 6) 恢复联网后补传：分批记录、封存确认、再拉状态
+python3 -m audioguide.gate_terminal push-records --db data/gate_g1.db \
+  --center http://127.0.0.1:8000 --terminal-id term_underground_t1 \
+  --batch-size 20 [--max-batches 1] [--all]   # --all 可重传已传记录验证幂等
+python3 -m audioguide.gate_terminal push-seal --db data/gate_g1.db \
+  --center http://127.0.0.1:8000 --terminal-id term_underground_t1 --auth-id auth_xxx
+python3 -m audioguide.gate_terminal sync --db data/gate_g1.db \
+  --center http://127.0.0.1:8000 --terminal-id term_underground_t1
+#   中心不可达时 sync 返回 ok:false 且记录保持 pending，联网后重跑即可
+
+# 7) 可选：把终端作为本机 HTTP  kiosk 服务常驻（断网时 /checkin、/seal 照常）
+python3 -m audioguide.gate_terminal serve --db data/gate_g1.db --host 127.0.0.1 --port 8101
+#   GET /healthz | GET /status | GET /auths | POST /checkin | POST /seal | POST /sync
+```
+
+CLI 成功输出单个 JSON 文档；业务拒绝输出 `{"ok":false,"error":{"code":...}}` 并以非零码退出（本地校验类 `2`，中心 4xx 冲突类 `3`，网络/其他 `1`），便于脚本与闸机程序判定。
+
+## 可复跑示例
+
+```bash
+# 自动：起中心（随机空闲端口）-> 建场报名 -> G1 发权 5+1 -> T1 拉取 ->
+# 断网三批放行/重启/超额与重送校验 -> 交班封存 -> 中心保守账目 ->
+# 封存先到、分批、重送、冲突重送、漏传补传、自动结清 ->
+# 余量 3+1 交 G2/T2 分批进场 -> 重启中心与终端续办 -> 最终 8+2 闭环
+./examples/demo_offline_gate.sh
+# 或：python3 examples/demo_offline_gate.py [--port 8131] [--no-restart-center]
+```
+
+脚本每次先清空 `examples/.offline_demo/`（含 `center.db`、两个终端库与 `center.log`），全过程带断言，任何不变量被破坏都会以非零码失败并打印中心日志尾部；成功时末尾打印两个闸口授权的最终状态。它演示的数字账：团票额 8 普通 + 2 轮椅；地下 G1 授权 5+1、实到 5+1，结清前中心显示 `C=0/0、O=5/1、A=3/1`；结清后 `A=3/1` 正好交给地面 G2；G2 实到 3+1 后全场 `C=8/2、O=0/0、A=0/0`。
+
+自动化覆盖：
+
+```bash
+python3 -m unittest discover -s tests -v
+# 新增 tests/test_offline_admission.py 共 9 个用例，含：
+#  发权拆分/幂等/账目恒等式、乱序封存与冲突/漏传/自动结清、
+#  退订换场锁定与交集规则、20 线程并发发权不超额、
+#  中心重启状态保留、终端 CLI 子进程全流程、终端库重启持久化与 serve HTTP。
+```
+
+## 离线验票主要错误码
+
+| code | HTTP | 含义 |
+|---|---|---|
+| `station_not_on_effective_route` | 409 | 站不在该团当前生效线路中，不能发权 |
+| `station_not_in_swap_intersection` | 409 | 换场待确认期间只能给原线∩选中线的站发新权 |
+| `admission_quota_exceeded` | 409 | `已结清实到 + 未结清授权整额 + 本次` 超出团站票额（两类独立） |
+| `idempotency_conflict` | 409 | 同一发权请求号携带了不同内容 |
+| `admission_station_locked` | 409 | 站有未结清授权或放行记录，不能退订/换场移除 |
+| `admission_record_conflict` | 409 | 同 `release_id` 重送内容与原记录不同，原记录保留 |
+| `admission_request_conflict` | 409 | 同 `(auth_id,request_id)` 对应了不同放行记录 |
+| `seal_conflict` | 409 | 同一授权的封存清单内容不一致 |
+| `auth_quota_exceeded` | 409 | 回传累计超过授权配额，整批未写入 |
+| `authorization_settled` | 409 | 授权已结清，不接受新放行号 |
+| `terminal_auth_mismatch` / `record_authorization_mismatch` | 409 | 终端/闸口/团/站与授权绑定不一致 |
+| `terminal_quota_exceeded` | 终端退出码 2 | 终端本地两类余量不能同时覆盖本次放行 |
+| `terminal_request_conflict` | 终端退出码 2 | 同一放行请求号重送内容改变 |
+| `auth_sealed` | 终端退出码 2 / HTTP 409 | 授权已退班封存，终端停用 |
+| `center_unreachable` | 终端退出码 1 | 补传时连不上中心；本地记录已持久化，稍后 `sync` |
+

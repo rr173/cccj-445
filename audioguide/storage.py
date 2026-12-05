@@ -339,6 +339,109 @@ CREATE TABLE IF NOT EXISTS tour_swap_decisions (
     decided_at TEXT NOT NULL,
     UNIQUE(plan_id, booking_id)
 );
+
+-- ======================================================================
+-- Offline gate admission / ticket verification
+-- ======================================================================
+-- A gate is a physical entrance; every gate is bound to one designated
+-- museum terminal that keeps a durable local copy of its authorization
+-- slices and release records.
+CREATE TABLE IF NOT EXISTS tour_gates (
+    gate_id TEXT PRIMARY KEY,
+    name TEXT,
+    terminal_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Terminal contact book: last time a terminal pulled or pushed.  The center
+-- never times out an unsettled slice on its own; this timestamp only lets
+-- staff see how stale an old gate is.
+CREATE TABLE IF NOT EXISTS tour_terminals (
+    terminal_id TEXT PRIMARY KEY,
+    last_seen_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- One authorization = one quota slice of one group's ticket at one station
+-- (session stop), handed to one gate/terminal.  Quotas are independent for
+-- regular seats and wheelchair spots.  Lifecycle:
+--   active   -> issued online, terminal may admit against it offline
+--   sealed   -> the terminal uploaded the shift-close manifest; the center
+--               is waiting for every listed pre-close record
+--   settled  -> all manifest records received and reconciled; the slice's
+--               unused quota is released back to the group-station pool
+CREATE TABLE IF NOT EXISTS tour_admission_auths (
+    auth_id TEXT PRIMARY KEY,
+    booking_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    gate_id TEXT NOT NULL,
+    terminal_id TEXT NOT NULL,
+    regular_quota INTEGER NOT NULL,
+    wheelchair_quota INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    idempotency_key TEXT,
+    request_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sealed_at TEXT,
+    settled_at TEXT,
+    settle_summary_json TEXT,
+    UNIQUE(idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_auth_booking_session
+    ON tour_admission_auths(booking_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_adm_auth_terminal ON tour_admission_auths(terminal_id);
+CREATE INDEX IF NOT EXISTS idx_adm_auth_gate ON tour_admission_auths(gate_id);
+CREATE INDEX IF NOT EXISTS idx_adm_auth_status ON tour_admission_auths(status);
+
+-- Release (admission) records uploaded by terminals.  release_id is minted
+-- by the terminal and is the durable identity of one admission batch;
+-- (auth_id, request_id) guards re-submission of the same check-in request.
+-- A re-send with the same release_id but different content is a conflict and
+-- is rejected; the first received record is always preserved.
+CREATE TABLE IF NOT EXISTS tour_admission_records (
+    release_id TEXT PRIMARY KEY,
+    auth_id TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    gate_id TEXT NOT NULL,
+    terminal_id TEXT NOT NULL,
+    request_id TEXT,
+    regular_count INTEGER NOT NULL,
+    wheelchair_count INTEGER NOT NULL,
+    occurred_at TEXT,
+    client_created_at TEXT,
+    payload_hash TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(auth_id, request_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_rec_auth ON tour_admission_records(auth_id);
+CREATE INDEX IF NOT EXISTS idx_adm_rec_booking_session
+    ON tour_admission_records(booking_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_adm_rec_terminal ON tour_admission_records(terminal_id);
+
+-- Shift-close (seal) manifests.  Exactly one seal per authorization; the
+-- release_ids list is the complete set of records the terminal had persisted
+-- when the gate went off shift, so the center knows which records must
+-- arrive before the authorization can be settled.
+CREATE TABLE IF NOT EXISTS tour_admission_seals (
+    seal_id TEXT PRIMARY KEY,
+    auth_id TEXT NOT NULL UNIQUE,
+    terminal_id TEXT NOT NULL,
+    gate_id TEXT NOT NULL,
+    sealed_at TEXT NOT NULL,
+    release_ids_json TEXT NOT NULL,
+    regular_total INTEGER NOT NULL,
+    wheelchair_total INTEGER NOT NULL,
+    payload_hash TEXT NOT NULL,
+    idempotency_key TEXT,
+    received_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_seal_terminal ON tour_admission_seals(terminal_id);
 """
 
 
