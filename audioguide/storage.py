@@ -1,0 +1,297 @@
+"""SQLite persistence for the guided-narration handoff service."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS people (
+    person_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scripts (
+    script_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    current_revision_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS script_revisions (
+    revision_id TEXT PRIMARY KEY,
+    script_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    note TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(script_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS paragraphs (
+    paragraph_id TEXT PRIMARY KEY,
+    revision_id TEXT NOT NULL,
+    paragraph_key TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    title TEXT,
+    delivery_mode TEXT NOT NULL DEFAULT 'verbatim',
+    UNIQUE(revision_id, paragraph_key)
+);
+
+CREATE TABLE IF NOT EXISTS sentences (
+    sentence_id TEXT PRIMARY KEY,
+    revision_id TEXT NOT NULL,
+    paragraph_key TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    occurrence_no INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    content_norm TEXT NOT NULL,
+    requirement TEXT NOT NULL DEFAULT 'verbatim',
+    UNIQUE(revision_id, paragraph_key, occurrence_no)
+);
+
+CREATE TABLE IF NOT EXISTS handovers (
+    handover_id TEXT PRIMARY KEY,
+    script_id TEXT NOT NULL,
+    paragraph_key TEXT NOT NULL,
+    title TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    handover_id TEXT,
+    script_id TEXT NOT NULL,
+    paragraph_key TEXT,
+    shift_index INTEGER NOT NULL DEFAULT 1,
+    narrator_id TEXT,
+    revision_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    planned_start_at TEXT,
+    planned_end_at TEXT,
+    actual_start_at TEXT,
+    actual_end_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staff_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    person_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    start_at TEXT NOT NULL,
+    end_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_assignments_person_time
+    ON staff_assignments(person_id, role, start_at, end_at);
+CREATE INDEX IF NOT EXISTS idx_assignments_session
+    ON staff_assignments(session_id, role, status);
+
+CREATE TABLE IF NOT EXISTS narration_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    narrator_id TEXT,
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    note TEXT,
+    status TEXT NOT NULL DEFAULT 'registered',
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(session_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS narration_claims (
+    claim_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    sentence_id TEXT,
+    paragraph_key TEXT NOT NULL,
+    occurrence_no INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    content_norm TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    UNIQUE(event_id, paragraph_key, occurrence_no, content_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_claims_session ON narration_claims(session_id);
+CREATE INDEX IF NOT EXISTS idx_claims_event ON narration_claims(event_id);
+
+CREATE TABLE IF NOT EXISTS proof_reviews (
+    review_id TEXT PRIMARY KEY,
+    event_id TEXT,
+    interval_id TEXT,
+    session_id TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT,
+    changes_json TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(reviewer_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS verification_intervals (
+    interval_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    transcriber_id TEXT NOT NULL,
+    assignment_id TEXT,
+    source_event_id TEXT,
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    note TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    UNIQUE(session_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_transcriber_time
+    ON verification_intervals(transcriber_id, status, start_at, end_at);
+CREATE INDEX IF NOT EXISTS idx_verification_session
+    ON verification_intervals(session_id, status);
+
+CREATE TABLE IF NOT EXISTS verified_links (
+    link_id TEXT PRIMARY KEY,
+    interval_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    sentence_id TEXT,
+    paragraph_key TEXT NOT NULL,
+    occurrence_no INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    content_norm TEXT NOT NULL,
+    coverage TEXT NOT NULL DEFAULT 'full',
+    fragment TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(interval_id, paragraph_key, occurrence_no, content_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_links_identity
+    ON verified_links(session_id, paragraph_key, occurrence_no, content_norm);
+CREATE INDEX IF NOT EXISTS idx_links_interval ON verified_links(interval_id);
+
+CREATE TABLE IF NOT EXISTS equivalence_proofs (
+    proof_id TEXT PRIMARY KEY,
+    script_id TEXT NOT NULL,
+    from_revision_id TEXT NOT NULL,
+    to_revision_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    editor_id TEXT,
+    status TEXT NOT NULL DEFAULT 'submitted',
+    note TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT,
+    decision_note TEXT,
+    UNIQUE(script_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS equivalence_mappings (
+    mapping_id TEXT PRIMARY KEY,
+    proof_id TEXT NOT NULL,
+    source_revision_id TEXT NOT NULL,
+    source_sentence_id TEXT,
+    source_paragraph_key TEXT NOT NULL,
+    source_occurrence_no INTEGER NOT NULL,
+    source_content TEXT NOT NULL,
+    source_content_norm TEXT NOT NULL,
+    target_revision_id TEXT NOT NULL,
+    target_sentence_id TEXT,
+    target_paragraph_key TEXT NOT NULL,
+    target_occurrence_no INTEGER NOT NULL,
+    target_content TEXT NOT NULL,
+    target_content_norm TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'align',
+    coverage TEXT NOT NULL DEFAULT 'full',
+    source_fragment TEXT,
+    target_fragment TEXT,
+    position INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_mappings_proof ON equivalence_mappings(proof_id);
+CREATE INDEX IF NOT EXISTS idx_mappings_target
+    ON equivalence_mappings(target_revision_id, target_paragraph_key, target_occurrence_no, target_content_norm);
+
+CREATE TABLE IF NOT EXISTS continuation_lists (
+    list_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'session',
+    include_reuse INTEGER NOT NULL DEFAULT 0,
+    resume_json TEXT,
+    summary_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuation_items (
+    item_id TEXT PRIMARY KEY,
+    list_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    paragraph_key TEXT NOT NULL,
+    occurrence_no INTEGER NOT NULL,
+    content_norm TEXT NOT NULL,
+    content TEXT NOT NULL,
+    state TEXT NOT NULL,
+    segment_state TEXT NOT NULL,
+    granted INTEGER NOT NULL DEFAULT 0,
+    grant_kind TEXT,
+    authorization_id TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(list_id, paragraph_key, occurrence_no, content_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_continuation_items_session
+    ON continuation_items(session_id, list_id);
+"""
+
+
+class Database:
+    def __init__(self, path: str = "audioguide.db") -> None:
+        self.path = path
+        if path != ":memory:":
+            Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def loads(value: str | None, default: Any = None) -> Any:
+    if value is None or value == "":
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return default
