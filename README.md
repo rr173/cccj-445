@@ -343,14 +343,17 @@ audioguide/
   http_api.py             # HTTP 路由、JSON、线程服务器
   service.py              # 讲解接续用例服务、状态机、授权和覆盖计算
   booking.py              # 场馆团体预约与联合换场用例服务
+  receivers.py            # 跨服务台助听接收机借还：设备/预约、优先级链式求解、扫码保护与幂等交接
   admissions.py           # 离线验票：中心发权、记录/封存回传、结清与场次账目
   gate_terminal.py        # 可断网运行的闸口终端入口（本地 SQLite + CLI + 可选本地 HTTP）
   storage.py              # SQLite schema 与连接
   domain.py               # 时间/身份/差异/覆盖纯逻辑
 tests/test_backend.py     # 讲解接续端到端 HTTP 不变量测试
 tests/test_tour_booking.py# 团体预约与联合换场端到端测试
+tests/test_receivers.py   # 跨台助听接收机借还端到端测试（优先级/安全扫码/幂等/并发/重启）
 tests/test_offline_admission.py # 离线验票/闸口终端/并发/重启端到端测试
 examples/demo_tour.sh     # 团体预约与联合换场示例
+examples/demo_receivers.py / .sh # 可复跑的东馆领西馆还跨台借还示例（含重启与并发扫码）
 examples/demo_offline_gate.py / .sh  # 分批进场、断网退班补传、余量转交第二闸口的可复跑示例
 ```
 
@@ -705,3 +708,203 @@ python3 -m unittest discover -s tests -v
 | `auth_sealed` | 终端退出码 2 / HTTP 409 | 授权已退班封存，终端停用 |
 | `center_unreachable` | 终端退出码 1 | 补传时连不上中心；本地记录已持久化，稍后 `sync` |
 
+---
+
+# 场馆无障碍导览：跨服务台助听接收机借还
+
+同一后端在团体预约/联合换场/离线验票之上新增**助听接收机跨服务台借还**子系统（`audioguide/receivers.py`，接口前缀 `/api/tour/receivers`）。典型场景：导览团在**东馆服务台**领取助听接收机，参观结束从**西馆**离馆，可就近在西馆归还；馆务需要一眼看出哪些预约有设备可安排，并在现场扫码发放时保住其余预约。所有数据仍在同一个 SQLite 文件、同一把操作锁内，重启后预约与未归还记录继续有效。
+
+## 核心规则
+
+1. **设备台账**：馆务按**序列号 `serial_no`** 登记每台接收机、它支持的功能码集合（如 `["fm","loop","bluetooth"]`）和**当前所在服务台 `desk_id`**。序列号是设备的持久身份；设备到货/人工移位可用 `POST /devices/{serial}/location` 登记（已借出的设备不能直接移位，位置以归还记录为准）。
+2. **预约绑定有效报名号**：每个设备预约必须带一个在 `tour_bookings` 中存在且 `status=active` 的 `booking_id`（即既有导览后端的报名号）；已取消报名不能新建预约。预约指定：必需功能 `features`、取机台 `pickup_desk_id`、还机台 `return_desk_id`（可以相同，也可以不同）、借用起止 `start_at/end_at`。
+3. **同一台满足全部功能**：一项预约的多个功能必须由**同一台**设备同时支持（要求集合是设备功能集合的子集），绝不会把两台设备的功能拼给一个预约；一次借出从发放到归还是同一序列号。
+4. **时间由馆务登记**：借用时段就是预约上的 `[start_at, end_at)`，联合换场（swap）只改团体的讲解场次线路，**不会**自动改动设备借用时段；设备子系统也不向换场回写任何时间。
+5. **撤销与退订级联**：工作人员可撤销**尚未取机**（`status=booked`）的预约；`POST /api/tour/bookings/{id}/cancel` 退订报名时，在同一数据库事务内把该团所有 `booked` 设备预约置为 `cancelled`（`cancel_reason=booking_cancelled`）。已发出（`issued`）的预约和未归还交接单**不受影响**——设备仍须实际归还，退订不能销掉借出记录，归还接口照常办理。
+6. **安排模型（时间展开的设备链）**：
+   - 预约按约定开始时间安排取机；若 `start_at <= now < end_at` 且仍未领取，则按**从当前时刻开始**借用判定（有效起点 `eff_start=now`），且只能用一台**此刻确实在取机台、空闲**的设备。
+   - 一台设备完成预约 `r` 后，预计在 `r.end_at` 到达 `r.return_desk_id`；下一次预约若在同一服务台取机、且其有效开始不早于该时刻（端点相接允许），就可以接力使用同一台。跨东/西馆的流转正是这样形成的。
+   - 已借出的设备到了约定 `end_at` 仍未归还时，其物理位置不可知，**不再纳入安排池**（逾期排除）；实际归还后以**实到地点、实到时间**成为新的物理锚点。
+   - 实际归还允许提前、允许还到与约定不同的服务台；归还无条件记录，即使会让后续预约失去预计流转也照记，之后所有查询按新事实重算。
+   - 未取机预约到约定 `end_at`（含边界）惰性置为 `expired`，不能再扫码。
+7. **优先级贪心判定「可安排 / 待协调」**：每条预约有单调的首次登记序号 `priority_seq`（创建顺序）。馆务查询时，对所有有效（`booked` 且未到结束）预约按登记先后逐个处理：维护已保住的更早预约集合，每次求「已保住集合 + 当前预约」是否存在一条完整可行的设备链分配（DFS + 失败记忆化）；可行则当前预约为 `arrangeable`（**可安排**）并给出见证分配与预计流转，不可行则为 `pending_coordination`（**待协调**）。这等价于「在所有可行组合中，按首次登记先后逐个优先保住更早预约」的字典序最优覆盖。设备到货/登记、发放、归还、撤销/退订、时间跨过截止点后，**每次查询都用同一规则实时重判**，不存储易过期的安排结论。
+8. **预计流转只给可安排预约**：`arrangeable` 预约带 `predicted_flow`（见证序列号、取/还台与时间、上一环来源：当前台存量 / 进行中借出 / 上一条预计预约、链上位置）；`pending_coordination` 与非有效预约的 `predicted_flow=null`。看板 `GET /board` 另给 `predicted_flows` 设备链汇总，且只覆盖可安排集合。
+9. **现场扫码的全局保护**：在 `[start_at, end_at)` 内、对 `可安排` 预约扫描设备时，服务端依次校验：预约时间窗、安排状态、设备已登记、全部功能由该台满足、设备当前就在取机台、无未归还借出。随后用**假设把该序列号发给本预约**的状态重跑同一套优先级判定；若该发放会让任何**其他当前可安排**预约失去可行安排，返回 `409 issue_would_break_arrangement`（`details.lost_reservation_ids` 列出受影响预约），不写任何记录；馆务换一台再扫即可。校验通过才在一个事务内写交接单、置设备 `lent`、置预约 `issued`。
+10. **并发与幂等**：所有 HTTP 路由共用同一把操作锁串行化；发放事务用 `BEGIN IMMEDIATE` 并在事务内复检状态，`receiver_handovers` 上还有部分唯一索引 `UNIQUE(serial_no) WHERE status='open'`，因此**同一台设备的并发扫码最多办成一笔借出**（并发测试 16 线程）。发放请求带**交接单号 `handover_no`**（也可用 `idempotency_key`/`Idempotency-Key` 头）：同一单号且请求内容哈希一致的原样重送返回原交接单（`200`，`replayed=true`）；同一单号但内容改变返回 `409 handover_conflict`，原记录保留。
+11. **查询区分两层事实**：预约接口讲「安排」（`arrangement/predicted_flow/status`）；设备接口讲「实物」（`location.kind=at_desk` 时给所在台与起始时间，`kind=with_borrower` 时给 `handover_no/reservation_id/booking_id/issued_at`）；交接单/归还记录是永久台账。重启进程后 SQLite 中的预约、交接单（含未归还）、归还凭单与设备位置全部继续有效。
+
+## 时间与演示时钟
+
+所有时间使用 ISO-8601 UTC（不带时区按 UTC），区间按半开 `[start,end)`、端点相接可接力。生产使用真实时钟；为让示例/测试可复跑地演示「时间跨过截止点」，接收机接口支持**每请求时钟覆盖**（仅影响本子系统的判定）：
+
+- GET 查询加 `?now=2030-03-10T10:00:00Z`；
+- POST body 带 `"now_at": "..."`（或 `"now"`）；
+- 或请求头 `X-Now: 2030-03-10T10:00:00Z`。
+
+不传时一律用当前真实 UTC 时间。归还的实际时间用 `returned_at`（可早于/晚于当前判定时刻，允许提前还、逾期还）。
+
+## 本地 HTTP 接口
+
+前缀 `/api/tour/receivers`，错误格式与既有接口一致：`{"error":{"code","message","details"}}`。
+
+### 服务台与设备
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tour/receivers/desks` | 服务台列表（含设备数/空闲数；自动出现仅被引用的台） |
+| POST | `/api/tour/receivers/desks` | 登记/更新服务台 `{desk_id?,name?}`；同 `desk_id` 重提返回 200 |
+| GET | `/api/tour/receivers/devices` | 设备列表；过滤 `?desk_id=&status=available\|lent&feature=loop&serial_no=` |
+| POST | `/api/tour/receivers/devices` | 登记设备 `{serial_no,features:[...],desk_id,desk_name?,note?}`；重复序列号 `409 receiver_device_exists` |
+| GET | `/api/tour/receivers/devices/{serial}` | 设备详情：功能、状态、**实物位置 `location`**、当前未归还交接单 |
+| POST | `/api/tour/receivers/devices/{serial}/location` | 登记设备到货/移位到某台 `{desk_id,at?}`；借出中 `409 device_lent_cannot_move` |
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/tour/receivers/devices \
+  -H 'Content-Type: application/json' \
+  -d '{"serial_no":"RX-E01","features":["fm","loop"],"desk_id":"desk_east","note":"东馆主力机"}'
+```
+
+设备详情的两层视图：
+
+```json
+{
+  "serial_no": "RX-E01", "features": ["fm", "loop"], "status": "lent",
+  "desk_id": "desk_east",
+  "location": {"kind": "with_borrower", "desk_id": "desk_east",
+    "handover_no": "HO_DEMO_E2", "reservation_id": "demo_r2",
+    "booking_id": "book_rx_b", "issued_at": "2030-03-10T10:00:00Z",
+    "agreed_return_desk_id": "desk_east", "agreed_end_at": "2030-03-10T11:00:00Z"},
+  "active_handover": { "handover_no": "HO_DEMO_E2", "status": "open", "...": "..." }
+}
+```
+
+空闲时 `location` 为 `{"kind":"at_desk","desk_id":"desk_west","since_at":"2030-03-10T09:55:00Z"}`。
+
+### 预约与馆务看板
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tour/receivers/reservations` | 预约列表；过滤 `?status=booked\|issued\|returned\|cancelled\|expired&booking_id=&arrangement=arrangeable\|pending_coordination`（也接受中文 `可安排/待协调` 与 `pending`），可带 `&now=` |
+| POST | `/api/tour/receivers/reservations` | 创建预约（支持 `idempotency_key`、可选 `reservation_id`）；返回含实时 `arrangement` 与 `predicted_flow`，新建设备/台引用会自动建档 |
+| GET | `/api/tour/receivers/reservations/{id}` | 预约详情 + 安排判定 + 预计流转 + 已绑定交接单 |
+| POST | `/api/tour/receivers/reservations/{id}/cancel` | 馆务撤销未取机预约 `{reason?}`；已发出 `409 reservation_already_issued`，已失效 `409 reservation_expired`，重复撤销幂等 |
+| GET | `/api/tour/receivers/board` | 馆务总看板：`now/desks/devices/reservations/arrangement_counts/predicted_flows/open_handovers` |
+
+创建预约示例（东馆 09:00 领、西馆 10:00 还，要求同一台同时支持 fm 与 loop）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/tour/receivers/reservations \
+  -H 'Content-Type: application/json' -d '{
+    "reservation_id": "rsv_demo_r1",
+    "booking_id": "book_demo_group",
+    "features": ["fm", "loop"],
+    "pickup_desk_id": "desk_east",
+    "return_desk_id": "desk_west",
+    "start_at": "2030-03-10T09:00:00Z",
+    "end_at":   "2030-03-10T10:00:00Z",
+    "now_at": "2030-03-10T08:30:00Z"
+  }'
+```
+
+可安排预约的 `predicted_flow` 形如：
+
+```json
+{
+  "serial_no": "RX-E01",
+  "pickup_desk_id": "desk_west", "pickup_at": "2030-03-10T10:00:00Z",
+  "agreed_start_at": "2030-03-10T10:00:00Z",
+  "return_desk_id": "desk_east", "return_at": "2030-03-10T11:00:00Z",
+  "source": {"kind": "predicted_reservation", "reservation_id": "rsv_demo_r1",
+             "desk_id": "desk_west", "available_at": "2030-03-10T10:00:00Z"},
+  "chain_position": 2, "chain_length": 3
+}
+```
+
+`source.kind` 取值：`device_location`（设备当前就在某台的存量锚点）、`open_loan`（接续一笔已发出但未到约定结束的借出）、`predicted_reservation`（接续另一条尚待取机的预计预约）。
+
+### 扫码发放（交接单）
+
+`POST /api/tour/receivers/issue`
+
+```json
+{
+  "handover_no": "HO-2030-03-10-001",
+  "reservation_id": "rsv_demo_r1",
+  "serial_no": "RX-E01",
+  "operator": "东馆台员·小周",
+  "issued_at": "2030-03-10T09:00:00Z",
+  "note": "现场扫码发放",
+  "now_at": "2030-03-10T09:00:00Z"
+}
+```
+
+- 新交接单 `201`；同 `handover_no` 同内容重送 `200` 且 `replayed=true`、返回原 `loan_id`；同号改内容 `409 handover_conflict`。
+- 成功返回交接单（含预约/报名/序列号/取还台快照/实际发放时间/状态）；预约转为 `issued`、设备转为 `lent`。
+- 典型拒绝：`outside_pickup_window`（`details.phase=before_start|after_end`）、`reservation_not_arrangeable`、`device_feature_mismatch`（`missing_features`）、`device_not_at_pickup_desk`（带设备当前台）、`device_already_lent`、`issue_would_break_arrangement`（带 `lost_reservation_ids/lost_reservations`）。
+
+### 归还与借出台账
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/tour/receivers/returns` | 按序列号/交接单登记实际归还：`{serial_no 或 handover_no, desk_id（实际台，必填）, returned_at?, note?}` |
+| POST | `/api/tour/receivers/handovers/{handover_no}/return` | 按交接单号归还，body 带 `desk_id/returned_at?` |
+| GET | `/api/tour/receivers/handovers`（别名 `/loans`） | 交接/借出记录；过滤 `?status=open\|returned&serial_no=&booking_id=&reservation_id=` |
+| GET | `/api/tour/receivers/handovers/{handover_no}` | 交接单详情，含 `return_record`（序列号/实际台/实际时间） |
+
+归还示例（提前 5 分钟、还到约定的西馆）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/tour/receivers/handovers/HO-2030-03-10-001/return \
+  -H 'Content-Type: application/json' \
+  -d '{"desk_id":"desk_west","returned_at":"2030-03-10T09:55:00Z","note":"团队提前结束"}'
+```
+
+重复归还同一交接单幂等返回原记录（`replayed=true`）；对没有未归还记录的序列号登记归还返回 `409 no_open_loan_for_serial`。
+
+### 主要错误码
+
+| code | HTTP | 含义 |
+|---|---|---|
+| `booking_not_found` / `booking_not_active` | 404 / 409 | 预约绑定的报名号不存在 / 已取消 |
+| `invalid_features` / `missing_field` / `invalid_time` / `invalid_interval` | 400 | 功能列表、必填字段、时间格式或区间非法 |
+| `receiver_device_exists` / `receiver_device_not_found` | 409 / 404 | 序列号重复登记 / 设备未登记 |
+| `receiver_reservation_not_found` / `reservation_exists` | 404 / 409 | 预约不存在 / 预约 ID 重复 |
+| `reservation_cancelled` / `reservation_expired` / `reservation_already_issued` / `reservation_not_pickable` | 409 | 预约当前状态不能发放或撤销 |
+| `outside_pickup_window` | 409 | 不在 `[start_at,end_at)` 扫码窗口（`phase` 标明 before_start/after_end） |
+| `reservation_not_arrangeable` | 409 | 预约当前为待协调，不能扫码发放 |
+| `device_feature_mismatch` | 409 | 该台设备不能独自满足全部必需功能 |
+| `device_not_at_pickup_desk` | 409 | 扫描设备当前实物不在预约取机台 |
+| `device_already_lent` | 409 | 设备已有未归还借出（含并发竞争的数据库兜底） |
+| `device_lent_cannot_move` | 409 | 借出中设备不能直接登记移位 |
+| `issue_would_break_arrangement` | 409 | 发放该序列号会使其他可安排预约失去可行安排，换一台再扫 |
+| `handover_conflict` | 409 | 同一交接单号重送内容与原记录不同，原记录保留 |
+| `handover_not_found` / `handover_not_open` | 404 / 409 | 交接单不存在 / 已归还 |
+| `no_open_loan_for_serial` | 409 | 该序列号当前没有未归还借出记录 |
+
+## 可复跑的跨台借还示例
+
+```bash
+# 自动：起中心（随机空闲端口 + 全新 examples/.receiver_demo/）→
+# 登记东/西/北三个台与 7 台设备、10 个有效报名号、8 个预约 →
+# 08:30 优先级看板（7 可安排 / 1 待协调，RX-E01 串起东→西接力）→
+# 馆务撤销 + 报名退订级联 → 北馆扫码安全拦截与换台 →
+# 交接单幂等/冲突、时间窗/功能/台校验 → 东馆发放 r1、09:55 提前还西馆、
+# 10:00 西馆扫同一台给 r2（跨台接力）→ 逾期排除/归还重判/还到别的台/到期失效 →
+# 16 线程并发扫同一台只成一笔 → 重启中心续办未归还记录并闭环 → 最终 7 张交接单全部归还
+./examples/demo_receivers.sh
+# 或：python3 examples/demo_receivers.py [--port 8140] [--no-restart]
+```
+
+脚本每次先清空 `examples/.receiver_demo/`（`center.db` 与 `center.log`），全过程带断言，任一不变量被破坏即以非零码失败并打印中心日志尾部；成功时打印 08:30 看板的「可安排/待协调 + 预计流转」表与最终设备实物位置。它与 `examples/demo_offline_gate.py` 一样通过真实 `server.py` 子进程和真实 HTTP 驱动，不依赖任何第三方包。
+
+自动化覆盖：
+
+```bash
+python3 -m unittest discover -s tests -v
+# 新增 tests/test_receivers.py 共 11 个用例（每个用例独立临时库+随机端口真实 HTTP 服务）：
+#  台/设备登记与过滤、报名绑定与「同一台满足全部功能」、
+#  优先级贪心 + 东西馆链式接力 + 供给短缺、扫码窗口/功能/台校验与交接单幂等冲突、
+#  扫码全局保护（挤掉他人即拒绝、换台成功）、实际归还台/时间与重算、
+#  馆务撤销与报名退订级联（借出记录保留仍可归还）、到期失效与逾期设备排除、
+#  16 线程同设备并发只成一笔、看板与实物视图分离、中心重启后预约/未归还记录续办。
+```

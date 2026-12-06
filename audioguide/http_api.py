@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlparse
 from .admissions import AdmissionService
 from .booking import BookingService
 from .domain import ApiError
+from .receivers import ReceiverService, bind_request_now
 from .service import Service
 from .storage import Database
 
@@ -19,6 +20,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     service: Service
     bookings: BookingService
     admissions: AdmissionService
+    receivers: ReceiverService
 
     server_version = "VolunteerGuide/1.0"
     protocol_version = "HTTP/1.1"
@@ -153,6 +155,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "GET /api/tour/terminals/{terminal_id}/authorizations",
                     "POST /api/tour/terminals/{terminal_id}/records",
                     "POST /api/tour/terminals/{terminal_id}/seals",
+                    "GET/POST /api/tour/receivers/desks",
+                    "GET/POST /api/tour/receivers/devices",
+                    "GET /api/tour/receivers/devices/{serial}",
+                    "POST /api/tour/receivers/devices/{serial}/location",
+                    "GET/POST /api/tour/receivers/reservations",
+                    "GET /api/tour/receivers/reservations/{id}",
+                    "POST /api/tour/receivers/reservations/{id}/cancel",
+                    "POST /api/tour/receivers/issue",
+                    "POST /api/tour/receivers/returns",
+                    "GET /api/tour/receivers/handovers",
+                    "GET /api/tour/receivers/handovers/{no}",
+                    "POST /api/tour/receivers/handovers/{no}/return",
+                    "GET /api/tour/receivers/board",
                 ],
             }
 
@@ -485,6 +500,100 @@ class ApiHandler(BaseHTTPRequestHandler):
         if m and method == "POST":
             return 200, a.ingest_seal(m.group(1), body)
 
+        # ------------------------------------------------- cross-desk receivers
+        if path == "/api/tour/receivers" or path.startswith("/api/tour/receivers/"):
+            return self.route_receivers(method, path, query, body)
+
+        raise ApiError(404, "not_found", f"没有这个本地接口: {method} {path}", {"path": path})
+
+    # --------------------------------------------------------- receiver lending
+    def route_receivers(
+        self, method: str, path: str, query: dict[str, str], body: dict[str, Any]
+    ) -> tuple[int, Any]:
+        r = self.receivers
+        # Optional per-request clock for deterministic demos/tests; the
+        # default is the real UTC clock.  Bound per request via ContextVar.
+        bind_request_now(
+            query.get("now")
+            or body.get("now_at")
+            or body.get("now")
+            or self.headers.get("X-Now")
+        )
+
+        # Service desks
+        if path == "/api/tour/receivers/desks":
+            if method == "GET":
+                return 200, r.list_desks()
+            if method == "POST":
+                desk, created = r.register_desk(body)
+                return (201 if created else 200), desk
+
+        # Devices
+        if path == "/api/tour/receivers/devices":
+            if method == "GET":
+                return 200, r.list_devices(
+                    desk_id=query.get("desk_id"),
+                    status=query.get("status"),
+                    feature=query.get("feature"),
+                    serial_no=query.get("serial_no") or query.get("serial"),
+                )
+            if method == "POST":
+                return 201, r.register_device(body)
+        m = re.fullmatch(r"/api/tour/receivers/devices/([^/]+)", path)
+        if m and method == "GET":
+            return 200, r.get_device(m.group(1))
+        m = re.fullmatch(r"/api/tour/receivers/devices/([^/]+)/location", path)
+        if m and method == "POST":
+            return 200, r.move_device_location(m.group(1), body)
+
+        # Reservations
+        if path == "/api/tour/receivers/reservations":
+            if method == "GET":
+                return 200, r.list_reservations(
+                    status=query.get("status"),
+                    booking_id=query.get("booking_id"),
+                    arrangement=query.get("arrangement") or query.get("arrangement_status"),
+                )
+            if method == "POST":
+                reservation, created = r.create_reservation(body)
+                return (201 if created else 200), reservation
+        m = re.fullmatch(r"/api/tour/receivers/reservations/([^/]+)", path)
+        if m and method == "GET":
+            return 200, r.get_reservation(m.group(1))
+        m = re.fullmatch(r"/api/tour/receivers/reservations/([^/]+)/cancel", path)
+        if m and method == "POST":
+            return 200, r.cancel_reservation(m.group(1), body)
+
+        # Scan-out issuance (handover order) and returns
+        if path == "/api/tour/receivers/issue" and method == "POST":
+            handover, created = r.issue_handover(body)
+            return (201 if created else 200), handover
+        if path in ("/api/tour/receivers/returns", "/api/tour/receivers/return") and method == "POST":
+            return 200, r.return_loan(body)
+
+        # Handover / loan records
+        if path in ("/api/tour/receivers/handovers", "/api/tour/receivers/loans"):
+            if method == "GET":
+                return 200, r.list_handovers(
+                    status=query.get("status"),
+                    serial_no=query.get("serial_no") or query.get("serial"),
+                    booking_id=query.get("booking_id"),
+                    reservation_id=query.get("reservation_id"),
+                )
+        m = re.fullmatch(r"/api/tour/receivers/handovers/([^/]+)", path)
+        if m and method == "GET":
+            return 200, r.get_handover(m.group(1))
+        m = re.fullmatch(r"/api/tour/receivers/handovers/([^/]+)/return", path)
+        if m and method == "POST":
+            return 200, r.return_loan(body, handover_no=m.group(1))
+        m = re.fullmatch(r"/api/tour/receivers/loans/([^/]+)/return", path)
+        if m and method == "POST":
+            return 200, r.return_loan(body, handover_no=m.group(1))
+
+        # Museum operations board
+        if path == "/api/tour/receivers/board" and method == "GET":
+            return 200, r.board()
+
         raise ApiError(404, "not_found", f"没有这个本地接口: {method} {path}", {"path": path})
 
 
@@ -503,18 +612,23 @@ def create_server(host: str = "127.0.0.1", port: int = 8000, db_path: str = "aud
     service = Service(db)
     bookings = BookingService(db, op_lock=service.op_lock)
     admissions = AdmissionService(db, op_lock=service.op_lock)
+    receivers = ReceiverService(db, op_lock=service.op_lock)
     # Cross-service invariants: booking cancel/swap consult the admission
-    # ledger; both share the same lock and SQLite file.
+    # ledger; booking unsubscribe cascades to unpicked receiver
+    # reservations; all share the same lock and SQLite file.
     bookings.admissions = admissions
+    bookings.receivers = receivers
     handler = type(
         "ConfiguredApiHandler",
         (ApiHandler,),
-        {"service": service, "bookings": bookings, "admissions": admissions},
+        {"service": service, "bookings": bookings, "admissions": admissions,
+         "receivers": receivers},
     )
     server = ThreadingHTTPServer((host, port), handler)
     server.db = db  # type: ignore[attr-defined]
     server.service = service  # type: ignore[attr-defined]
     server.bookings = bookings  # type: ignore[attr-defined]
     server.admissions = admissions  # type: ignore[attr-defined]
+    server.receivers = receivers  # type: ignore[attr-defined]
     bookings.start_sweeper()
     return server

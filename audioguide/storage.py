@@ -442,6 +442,117 @@ CREATE TABLE IF NOT EXISTS tour_admission_seals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_adm_seal_terminal ON tour_admission_seals(terminal_id);
+
+-- ======================================================================
+-- Cross-desk hearing-receiver lending (助听接收机跨服务台借还)
+-- ======================================================================
+-- A service desk (服务台) is a physical pickup/return point such as the
+-- East Hall or West Hall desk.  Desks are also auto-created when a device
+-- or reservation references a new desk id, so registration stays optional.
+CREATE TABLE IF NOT EXISTS receiver_desks (
+    desk_id TEXT PRIMARY KEY,
+    name TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- One row per physical receiver serial.  features_json is the stable set of
+-- feature codes the unit supports (e.g. ["fm","loop","bluetooth"]); a
+-- reservation's required features must be a subset of ONE device's set --
+-- features are never combined across different units.
+-- desk_id is the last known physical desk: the registered/current desk for
+-- an available device, or the scan-out pickup desk while lent.  The truth
+-- about a lent unit ("currently with whom") lives in receiver_handovers.
+CREATE TABLE IF NOT EXISTS receiver_devices (
+    serial_no TEXT PRIMARY KEY,
+    features_json TEXT NOT NULL DEFAULT '[]',
+    desk_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'available',  -- available | lent
+    note TEXT,
+    location_since_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rdev_desk ON receiver_devices(desk_id);
+CREATE INDEX IF NOT EXISTS idx_rdev_status ON receiver_devices(status);
+
+-- One reservation binds exactly one valid tour registration (booking_id).
+-- priority_seq is the monotonic first-registration order used by the
+-- priority greedy solver (earlier registration wins supply).  The borrow
+-- window and the two desks are registered by museum staff and are never
+-- rewritten by joint venue swaps.
+CREATE TABLE IF NOT EXISTS receiver_reservations (
+    priority_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id TEXT UNIQUE NOT NULL,
+    booking_id TEXT NOT NULL,
+    features_json TEXT NOT NULL DEFAULT '[]',
+    pickup_desk_id TEXT NOT NULL,
+    return_desk_id TEXT NOT NULL,
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'booked',
+    -- booked | issued | returned | cancelled | expired
+    cancel_reason TEXT,
+    idempotency_key TEXT UNIQUE,
+    handover_no TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rres_booking ON receiver_reservations(booking_id);
+CREATE INDEX IF NOT EXISTS idx_rres_status ON receiver_reservations(status);
+CREATE INDEX IF NOT EXISTS idx_rres_handover ON receiver_reservations(handover_no);
+
+-- One handover order (交接单号) = one scan-out loan of one serial against
+-- one reservation.  handover_no is the idempotency identity: an exact
+-- re-send returns the original row; the same number with changed content
+-- is rejected.  The partial unique index guarantees at most one OPEN loan
+-- per serial at the database level (concurrent scans can only book one).
+CREATE TABLE IF NOT EXISTS receiver_handovers (
+    handover_no TEXT PRIMARY KEY,
+    loan_id TEXT NOT NULL UNIQUE,
+    reservation_id TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    serial_no TEXT NOT NULL,
+    pickup_desk_id TEXT NOT NULL,
+    return_desk_id TEXT NOT NULL,
+    planned_start_at TEXT NOT NULL,
+    planned_end_at TEXT NOT NULL,
+    features_json TEXT NOT NULL DEFAULT '[]',
+    issued_at TEXT NOT NULL,
+    operator TEXT,
+    note TEXT,
+    payload_hash TEXT NOT NULL,
+    request_json TEXT,
+    status TEXT NOT NULL DEFAULT 'open',  -- open | returned
+    created_at TEXT NOT NULL,
+    returned_at TEXT,
+    actual_return_desk_id TEXT,
+    return_note TEXT,
+    return_record_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_rho_serial_status ON receiver_handovers(serial_no, status);
+CREATE INDEX IF NOT EXISTS idx_rho_reservation ON receiver_handovers(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_rho_booking ON receiver_handovers(booking_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rho_one_open_per_serial
+    ON receiver_handovers(serial_no) WHERE status = 'open';
+
+-- Actual return records: serial + actual desk + actual time.  Returns are
+-- always recorded, even when they disturb the predicted chain of later
+-- reservations; planning is re-derived from these facts on every query.
+CREATE TABLE IF NOT EXISTS receiver_returns (
+    return_id TEXT PRIMARY KEY,
+    handover_no TEXT NOT NULL UNIQUE,
+    loan_id TEXT NOT NULL,
+    serial_no TEXT NOT NULL,
+    desk_id TEXT NOT NULL,
+    returned_at TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rret_serial ON receiver_returns(serial_no);
 """
 
 

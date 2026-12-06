@@ -74,6 +74,9 @@ class BookingService:
         # Injected by the HTTP wiring after construction; the offline
         # admission service shares this database and operation lock.
         self.admissions: Any = None
+        # Cross-desk receiver service: a booking unsubscribe cancels that
+        # group's receiver reservations which have not yet been picked up.
+        self.receivers: Any = None
         self._stop_event = threading.Event()
         self._sweeper: threading.Thread | None = None
 
@@ -581,6 +584,11 @@ class BookingService:
                 "UPDATE tour_bookings SET status=?, updated_at=? WHERE booking_id=?",
                 (BOOKING_CANCELLED, timestamp, booking_id),
             )
+            # Unsubscribing the registration revokes every not-yet-picked
+            # receiver reservation of this group in the same transaction.
+            # Issued loans are untouched: devices still have to come back.
+            if self.receivers is not None:
+                self.receivers.cascade_cancel_for_booking(booking_id, timestamp)
 
         self._txn(_write)
         return self.get_booking(booking_id)
